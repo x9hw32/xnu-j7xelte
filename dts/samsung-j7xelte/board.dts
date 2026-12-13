@@ -1,0 +1,16 @@
+/dts-v1/;
+
+/ {
+	name = "samsung-j7xelte";
+	description = "Samsung Galaxy J7 2016 (Exynos 7870)";
+	soc = "s5e7870";
+	features = "battery-uefi";
+
+	backlight {
+		type = "soft";
+	};
+
+	loader {
+		fb-base = <0x67000000>;
+	};
+};

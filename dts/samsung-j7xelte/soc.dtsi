@@ -1,0 +1,17 @@
+/dts-v1/;
+
+/ {
+	name = "s5e7870";
+	description = "Samsung Exynos 7870";
+
+	platform {
+		io-base = <0x10000000>;
+		io-size = <0x08000000>;
+		gic-dist = <0x104E1000>;
+		gic-redist = <0x104E2000>;
+		uart = <0x13820000>;
+		cores = <8>;
+		core-shift = <0>;
+		psci = "smc";
+	};
+};

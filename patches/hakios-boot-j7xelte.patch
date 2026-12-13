@@ -1,0 +1,157 @@
+diff --git a/arch/arm64/boot/build.sh b/arch/arm64/boot/build.sh
+index 2ef768d..e573436 100755
+--- a/arch/arm64/boot/build.sh
++++ b/arch/arm64/boot/build.sh
+@@ -1,4 +1,4 @@
+-#!/bin/bash
++#!/usr/bin/env bash
+ # Build the XNU loader as a freestanding AArch64 UEFI application: clang and lld, no EDK2.
+ # platforms.h (the boards it knows) is made here, by tools/gen_headers.py, from the device packages that
+ # are there (arch/arm64/boot/dts/, HAKIOS_DEVICES): the loader knows the boards it was built with.
+diff --git a/arch/arm64/boot/efi.h b/arch/arm64/boot/efi.h
+index 414b2e5..8b119e2 100644
+--- a/arch/arm64/boot/efi.h
++++ b/arch/arm64/boot/efi.h
+@@ -273,4 +273,34 @@ typedef struct efi_rng {
+ } efi_rng;
+ #define EFI_RNG_PROTOCOL_GUID    { 0x3152bca5, 0xeade, 0x433d, { 0x86, 0x2e, 0xc0, 0x1c, 0xdc, 0x29, 0x1f, 0x44 } }
+ 
++#define EFI_LOADED_IMAGE_PROTOCOL_GUID       { 0x5b1b31a1, 0x9562, 0x11d2, { 0x8e, 0x3f, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b } }
++#define EFI_SIMPLE_FILE_SYSTEM_PROTOCOL_GUID { 0x0964e5b22, 0x6459, 0x11d2, { 0x8e, 0x39, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b } }
++#define EFI_FILE_MODE_READ 0x0000000000000001ULL
++
++typedef struct {
++	uint32_t revision;
++	efi_handle parent_handle;
++	void *system_table;
++	efi_handle device_handle;
++	void *file_path;
++	void *reserved;
++	uint32_t load_options_size;
++	void *load_options;
++	void *image_base;
++	uint64_t image_size;
++} efi_loaded_image;
++
++typedef struct efi_file_protocol {
++	uint64_t revision;
++	efi_status (EFIAPI *open)(struct efi_file_protocol *self, struct efi_file_protocol **new_handle, const char16 *file_name, uint64_t open_mode, uint64_t attributes);
++	efi_status (EFIAPI *close)(struct efi_file_protocol *self);
++	void *del;
++	efi_status (EFIAPI *read)(struct efi_file_protocol *self, uint64_t *buffer_size, void *buffer);
++} efi_file_protocol;
++
++typedef struct efi_simple_file_system_protocol {
++	uint64_t revision;
++	efi_status (EFIAPI *open_volume)(struct efi_simple_file_system_protocol *self, efi_file_protocol **root);
++} efi_simple_file_system_protocol;
++
+ #endif /* XNULOADER_EFI_H */
+diff --git a/arch/arm64/boot/loader.c b/arch/arm64/boot/loader.c
+index fbac0e1..81b53ef 100644
+--- a/arch/arm64/boot/loader.c
++++ b/arch/arm64/boot/loader.c
+@@ -103,6 +103,36 @@ efi_main(efi_handle image, efi_system_table *st)
+ 	wdt_arm();
+ 
+ 	int have_payload = parse_payload(&pi, 0);
++	if (!have_payload) {
++		static const efi_guid li_guid = EFI_LOADED_IMAGE_PROTOCOL_GUID;
++		static const efi_guid fs_guid = EFI_SIMPLE_FILE_SYSTEM_PROTOCOL_GUID;
++		efi_loaded_image *li = NULL;
++		efi_simple_file_system_protocol *fs = NULL;
++		efi_file_protocol *root = NULL, *f = NULL;
++		if (!EFI_ERROR(BS->handle_protocol(IMAGE, &li_guid, (void **)&li)) && li &&
++		    !EFI_ERROR(BS->handle_protocol(li->device_handle, &fs_guid, (void **)&fs)) && fs &&
++		    !EFI_ERROR(fs->open_volume(fs, &root)) && root &&
++		    !EFI_ERROR(root->open(root, &f, u"\\EFI\\hakios\\payload", EFI_FILE_MODE_READ, 0)) && f) {
++			uint64_t total = 0;
++			efi_status rst = 0;
++			while (total < PAYLOAD_MAX_SIZE) {
++				uint64_t chunk = PAYLOAD_MAX_SIZE - total;
++				if (chunk > 0x80000) chunk = 0x80000;
++				rst = f->read(f, &chunk, (void *)((uintptr_t)PAYLOAD_BASE + total));
++				if (EFI_ERROR(rst) || chunk == 0)
++					break;
++				total += chunk;
++			}
++			if (!EFI_ERROR(rst) && total > 0) {
++				print("loaded \\EFI\\hakios\\payload (%u bytes)\n", total);
++				have_payload = parse_payload(&pi, 0);
++			} else {
++				print("read payload failed: status=%x total=%u\n", rst, total);
++			}
++			f->close(f);
++			root->close(root);
++		}
++	}
+ 	/* ABL/U-Boot may start the loader without an XNUP payload. That is a
+ 	 * recoverable packaging or transfer error, not a reason to cold-reset the
+ 	 * phone: bring up the same fastboot channel used by --usb payloads so the
+diff --git a/arch/arm64/boot/src/return.c b/arch/arm64/boot/src/return.c
+index 8696167..64d8e04 100644
+--- a/arch/arm64/boot/src/return.c
++++ b/arch/arm64/boot/src/return.c
+@@ -65,10 +65,14 @@ __asm__ (
+         "  mrs x9, mdscr_el1\n     str x9, [x10, #320]\n"
+         "  mrs x9, s3_3_c4_c4_0\n          str x9, [x10, #328]\n"
+         "  mrs x9, s3_3_c4_c4_1\n          str x9, [x10, #336]\n"
+-        /* GICv3 CPU interface: the kernel reprograms it for its own interrupts */
++        /* GICv3 CPU interface: only if ID_AA64PFR0_EL1.GIC [27:24] != 0 */
++        "  mrs x9, id_aa64pfr0_el1\n"
++        "  ubfx x9, x9, #24, #4\n"
++        "  cbz x9, 9f\n"
+         "  mrs x9, icc_pmr_el1\n     str x9, [x10, #344]\n"
+         "  mrs x9, icc_igrpen1_el1\n str x9, [x10, #352]\n"
+         "  mrs x9, icc_bpr1_el1\n    str x9, [x10, #360]\n"
++        "9:\n"
+         "  mrs x9, spsel\n"
+         "  cbz x9, 1f\n"                  /* SP_EL0 is only accessible while running on SP_EL1 */
+         "  mrs x9, sp_el0\n        str x9, [x10, #304]\n"
+@@ -86,11 +90,16 @@ __asm__ (
+         ".globl loader_return_stub\n"
+         "loader_return_stub:\n"
+         "  msr daifset, #0xf\n"
+-        /* PSTATE bits the kernel may have left set. PAN in particular is fatal:
+-         * UEFI maps its memory as EL0-accessible, so with PAN every data access
+-         * (including the exception handler's own stack push) faults. */
++        /* PSTATE bits the kernel may have left set (only on ARMv8.1+ / v8.2+): */
++        "  mrs x9, id_aa64mmfr1_el1\n"
++        "  ubfx x11, x9, #20, #4\n"
++        "  cbz x11, 7f\n"
+         "  .inst 0xd500409f\n"          /* msr PAN, #0 */
++        "7:\n"
++        "  ubfx x11, x9, #4, #4\n"
++        "  cbz x11, 8f\n"
+         "  .inst 0xd500407f\n"          /* msr UAO, #0 */
++        "8:\n"
+         "  mrs x9, sctlr_el1\n"
+         "  bic x9, x9, #0x1\n"
+         "  bic x9, x9, #0x4\n"
+@@ -125,9 +134,13 @@ __asm__ (
+         "  ldr x9, [x10, #296]\n msr tpidrro_el0, x9\n"
+         "  ldr x9, [x10, #312]\n msr contextidr_el1, x9\n"
+         "  ldr x9, [x10, #320]\n msr mdscr_el1, x9\n"
++        "  mrs x9, id_aa64pfr0_el1\n"
++        "  ubfx x9, x9, #24, #4\n"
++        "  cbz x9, 9f\n"
+         "  ldr x9, [x10, #344]\n msr icc_pmr_el1, x9\n"
+         "  ldr x9, [x10, #360]\n msr icc_bpr1_el1, x9\n"
+         "  ldr x9, [x10, #352]\n msr icc_igrpen1_el1, x9\n"
++        "9:\n"
+         "  ldr x9, [x10, #328]\n msr s3_3_c4_c4_0, x9\n"
+         "  ldr x9, [x10, #336]\n msr s3_3_c4_c4_1, x9\n"
+         "  ldr x9, [x10, #104]\n msr cntkctl_el1, x9\n"
+diff --git a/arch/arm64/boot/src/run.c b/arch/arm64/boot/src/run.c
+index 04becf6..29c5362 100644
+--- a/arch/arm64/boot/src/run.c
++++ b/arch/arm64/boot/src/run.c
+@@ -441,6 +441,8 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
+ 	const struct platform *plat = PLAT;
+ 	struct dt_writer w = { .base = (uint8_t *)dt_pa, .cur = (uint8_t *)dt_pa, .end = (uint8_t *)dt_pa + dt_max, .depth = 0 };
+ 	uint64_t cntfrq = READ_SYSREG(CNTFRQ_EL0);
++	if (cntfrq == 0)
++		cntfrq = 26000000ULL;
+ 	uint64_t ranges[3] = { 0, plat->io_base, plat->io_size };
+ 	uint64_t reg2[2];
+ 	/* Darwin 26 (xnu-12377) asks the bootloader for 4*SHA512 = 256 entropy bytes (prng_random.c);

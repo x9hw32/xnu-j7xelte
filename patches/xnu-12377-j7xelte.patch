@@ -1,0 +1,355 @@
+diff --git a/osfmk/arm64/gic_v3_irq.c b/osfmk/arm64/gic_v3_irq.c
+index dc28d9b..a6ea139 100644
+--- a/osfmk/arm64/gic_v3_irq.c
++++ b/osfmk/arm64/gic_v3_irq.c
+@@ -51,12 +51,20 @@
+ #define GICD_ICPENDR(n)         (0x0280 + 4 * (n))
+ #define GICD_ICACTIVER(n)       (0x0380 + 4 * (n))
+ #define GICD_IPRIORITYR(n)      (0x0400 + (n))
++#define GICD_ITARGETSR(n)       (0x0800 + (n))
+ #define GICD_ICFGR(n)           (0x0c00 + 4 * (n))
+ #define GICD_IGRPMODR(n)        (0x0d00 + 4 * (n))
++#define GICD_SGIR               0x0f00
+ #define GICD_IROUTER(n)         (0x6000 + 8 * (n))
+ #define GICD_ICENABLERE(n)      (0x1400 + 4 * (n))  /* the extended SPIs', from GIC_INTID_ESPI_MIN on */
+ #define GICD_SIZE_LEAST         0x10000     /* every register above lies in the first 64 KB */
+ 
++#define GICC_CTLR               0x0000
++#define GICC_PMR                0x0004
++#define GICC_BPR                0x0008
++#define GICC_IAR                0x000c
++#define GICC_EOIR               0x0010
++
+ #define GICR_FRAME_SIZE         0x20000     /* RD_base + SGI_base per CPU */
+ #define GICR_TYPER              0x0008
+ #define GICR_TYPER_LAST         (1u << 4)
+@@ -83,7 +91,8 @@
+ #define GIC_SPI_MOST            48          /* attached at a time */
+ #define GIC_PRIORITY_DEFAULT    0xa0
+ 
+-static vm_offset_t gicd_base, gicr_base;
++static vm_offset_t gicd_base, gicr_base, gicc_base;
++static bool gic_is_v2;
+ #define GICD_TYPER              0x0004  /* [4:0] ITLinesNumber: SPIs up to 32 * (N + 1) - 1 */
+ #define GICD_TYPER_ESPI         (1u << 8)   /* extended SPIs, up to 32 * (ESPI_range [31:27] + 1) + 4095 */
+ static uint32_t gic_intid_most = 1019;  /* the last INTID the distributor has, from GICD_TYPER */
+@@ -153,7 +162,11 @@ static void
+ gic_mask(uint32_t intid)
+ {
+ 	if (intid < 32) {
+-		gic_write32(gicr_cpu_base[cpu_number()] + GICR_ICENABLER0, 1u << intid);
++		if (gic_is_v2) {
++			gic_write32(gicd_base + GICD_ICENABLER(0), 1u << intid);
++		} else {
++			gic_write32(gicr_cpu_base[cpu_number()] + GICR_ICENABLER0, 1u << intid);
++		}
+ 	} else if (intid < GIC_INTID_SPURIOUS_MIN) {
+ 		gic_write32(gicd_base + GICD_ICENABLER(intid / 32), 1u << (intid % 32));
+ 	} else if (intid >= GIC_INTID_ESPI_MIN && intid <= gic_espi_most) {
+@@ -174,6 +187,11 @@ gic_mask(uint32_t intid)
+ static void
+ gic_send_sgi(uint32_t phys_id, uint32_t sgi)
+ {
++	if (gic_is_v2) {
++		gic_write32(gicd_base + GICD_SGIR, (1u << (16 + (phys_id & 7))) | (sgi & 0xf));
++		__builtin_arm_dsb(DSB_ISHST);
++		return;
++	}
+ 	uint64_t aff0 = phys_id & 0xff, aff1 = (phys_id >> 8) & 0xff, aff2 = (phys_id >> 16) & 0xff;
+ 
+ 	/* (Aff2 in [39:32]: cluster affinity level 2) */
+@@ -224,6 +242,9 @@ gic_spi_handle(uint32_t intid)
+ static void
+ gic_distributor_settle(void)
+ {
++	if (gic_is_v2) {
++		return;
++	}
+ 	while (gic_read32(gicd_base + GICD_CTLR) & GICD_CTLR_RWP) {
+ 		/* wait for the change to take effect */
+ 	}
+@@ -290,12 +311,22 @@ gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint
+ 	gic_write32(gicd_base + GICD_ICPENDR(intid / 32), 1u << (intid % 32));
+ 	gic_write32(gicd_base + GICD_ICACTIVER(intid / 32), 1u << (intid % 32));
+ 	gic_write32(gicd_base + GICD_IGROUPR(intid / 32), gic_read32(gicd_base + GICD_IGROUPR(intid / 32)) | 1u << (intid % 32));
+-	gic_write32(gicd_base + GICD_IGRPMODR(intid / 32), gic_read32(gicd_base + GICD_IGRPMODR(intid / 32)) & ~(1u << (intid % 32)));
++	if (!gic_is_v2) {
++		gic_write32(gicd_base + GICD_IGRPMODR(intid / 32), gic_read32(gicd_base + GICD_IGRPMODR(intid / 32)) & ~(1u << (intid % 32)));
++	}
+ 	*(volatile uint8_t *)(gicd_base + GICD_IPRIORITYR(intid)) = GIC_PRIORITY_DEFAULT;
+ 	config = gic_read32(gicd_base + GICD_ICFGR(intid / 16)) & ~(3u << (intid % 16 * 2));
+ 	gic_write32(gicd_base + GICD_ICFGR(intid / 16), config | (edge ? 2u : 0u) << (intid % 16 * 2));
+-	/* GICD_IROUTER: Aff3 in [39:32], Aff2.Aff1.Aff0 in [23:0]; bit 31 (any processor) clear */
+-	*(volatile uint64_t *)(gicd_base + GICD_IROUTER(intid)) = (mpidr & 0xff00000000ull) | (mpidr & 0xffffff);
++	if (gic_is_v2) {
++		uint8_t target = *(volatile uint8_t *)(gicd_base + GICD_ITARGETSR(0));
++		if (target == 0) {
++			target = (uint8_t)(1u << (cpu_number() & 7));
++		}
++		*(volatile uint8_t *)(gicd_base + GICD_ITARGETSR(intid)) = target;
++	} else {
++		/* GICD_IROUTER: Aff3 in [39:32], Aff2.Aff1.Aff0 in [23:0]; bit 31 (any processor) clear */
++		*(volatile uint64_t *)(gicd_base + GICD_IROUTER(intid)) = (mpidr & 0xff00000000ull) | (mpidr & 0xffffff);
++	}
+ 	simple_unlock(&gic_spi_lock);
+ 	gic_distributor_settle();
+ 	gic_v3_spi_unmask(intid);
+@@ -338,8 +369,8 @@ gic_irq_handler(__unused void *target, __unused void *refCon, __unused void *nub
+ 	int cpu = cpu_number();
+ 
+ 	for (;;) {
+-		uint64_t iar = __builtin_arm_rsr64("ICC_IAR1_EL1");
+-		uint32_t intid = (uint32_t)(iar & 0xffffff);
++		uint64_t iar = gic_is_v2 ? gic_read32(gicc_base + GICC_IAR) : __builtin_arm_rsr64("ICC_IAR1_EL1");
++		uint32_t intid = gic_is_v2 ? (uint32_t)(iar & 0x3ff) : (uint32_t)(iar & 0xffffff);
+ 
+ 		/*
+ 		 * (only 1020 to 1023 mean there is nothing to take: an extended SPI or an LPI above them has
+@@ -369,7 +400,11 @@ gic_irq_handler(__unused void *target, __unused void *refCon, __unused void *nub
+ 			gic_last_unhandled = intid;
+ 		}
+ 
+-		__builtin_arm_wsr64("ICC_EOIR1_EL1", iar);
++		if (gic_is_v2) {
++			gic_write32(gicc_base + GICC_EOIR, (uint32_t)iar);
++		} else {
++			__builtin_arm_wsr64("ICC_EOIR1_EL1", iar);
++		}
+ 		__builtin_arm_isb(ISB_SY);
+ 		gic_active_iar[cpu] = 0;
+ 	}
+@@ -399,7 +434,11 @@ gic_v3_irq_quiesce(void)
+ 		}
+ 	}
+ 	if (gic_active_iar[cpu] != 0) {
+-		__builtin_arm_wsr64("ICC_EOIR1_EL1", gic_active_iar[cpu] & ~GIC_IAR_TAKEN);
++		if (gic_is_v2) {
++			gic_write32(gicc_base + GICC_EOIR, (uint32_t)(gic_active_iar[cpu] & ~GIC_IAR_TAKEN));
++		} else {
++			__builtin_arm_wsr64("ICC_EOIR1_EL1", gic_active_iar[cpu] & ~GIC_IAR_TAKEN);
++		}
+ 		__builtin_arm_isb(ISB_SY);
+ 		gic_active_iar[cpu] = 0;
+ 	}
+@@ -428,17 +467,28 @@ gic_v3_irq_cpu_shutdown(void)
+ 	}
+ 	cpu = cpu_number();
+ 	if (gic_active_iar[cpu] != 0) {
+-		__builtin_arm_wsr64("ICC_EOIR1_EL1", gic_active_iar[cpu] & ~GIC_IAR_TAKEN);
++		if (gic_is_v2) {
++			gic_write32(gicc_base + GICC_EOIR, (uint32_t)(gic_active_iar[cpu] & ~GIC_IAR_TAKEN));
++		} else {
++			__builtin_arm_wsr64("ICC_EOIR1_EL1", gic_active_iar[cpu] & ~GIC_IAR_TAKEN);
++		}
+ 		__builtin_arm_isb(ISB_SY);
+ 		gic_active_iar[cpu] = 0;
+ 	}
+-	gicr = gicr_cpu_base[cpu];
+-	if (gicr != 0) {
+-		gic_write32(gicr + GICR_ICENABLER0, 0xffffffffu);
+-		gic_write32(gicr + GICR_ICPENDR0, 0xffffffffu);
+-		gic_write32(gicr + GICR_ICACTIVER0, 0xffffffffu);
++	if (gic_is_v2) {
++		gic_write32(gicd_base + GICD_ICENABLER(0), 0xffffffffu);
++		gic_write32(gicd_base + GICD_ICPENDR(0), 0xffffffffu);
++		gic_write32(gicd_base + GICD_ICACTIVER(0), 0xffffffffu);
++		gic_write32(gicc_base + GICC_CTLR, 0);
++	} else {
++		gicr = gicr_cpu_base[cpu];
++		if (gicr != 0) {
++			gic_write32(gicr + GICR_ICENABLER0, 0xffffffffu);
++			gic_write32(gicr + GICR_ICPENDR0, 0xffffffffu);
++			gic_write32(gicr + GICR_ICACTIVER0, 0xffffffffu);
++		}
++		__builtin_arm_wsr64("ICC_IGRPEN1_EL1", 0);
+ 	}
+-	__builtin_arm_wsr64("ICC_IGRPEN1_EL1", 0);
+ 	__builtin_arm_isb(ISB_SY);
+ 	gic_cpu_up[cpu_number()] = false;      /* started again (the system's wake), it is set up again */
+ }
+@@ -459,6 +509,13 @@ static uint64_t gicr_stride;
+ void
+ gic_v3_irq_sleep_enter(void)
+ {
++	if (gic_is_v2) {
++		*(volatile uint8_t *)(gicd_base + GICD_IPRIORITYR(GIC_INTID_VTIMER)) = GIC_PRIORITY_SLEEP_TIMER;
++		__builtin_arm_dsb(DSB_SY);
++		gic_write32(gicc_base + GICC_PMR, GIC_PRIORITY_SLEEP_MASK);
++		__builtin_arm_isb(ISB_SY);
++		return;
++	}
+ 	vm_offset_t gicr = gicr_cpu_base[cpu_number()];
+ 
+ 	if (gicr != 0) {
+@@ -472,6 +529,13 @@ gic_v3_irq_sleep_enter(void)
+ void
+ gic_v3_irq_sleep_exit(void)
+ {
++	if (gic_is_v2) {
++		*(volatile uint8_t *)(gicd_base + GICD_IPRIORITYR(GIC_INTID_VTIMER)) = GIC_PRIORITY_DEFAULT;
++		__builtin_arm_dsb(DSB_SY);
++		gic_write32(gicc_base + GICC_PMR, 0xff);
++		__builtin_arm_isb(ISB_SY);
++		return;
++	}
+ 	vm_offset_t gicr = gicr_cpu_base[cpu_number()];
+ 
+ 	if (gicr != 0) {
+@@ -527,6 +591,7 @@ gic_v3_irq_cpu_init(void)
+ 		void const *prop;
+ 		unsigned int prop_size;
+ 
++		gic_is_v2 = ((__builtin_arm_rsr64("ID_AA64PFR0_EL1") >> 24) & 0xf) == 0;
+ 		if (SecureDTLookupEntry(NULL, "/arm-io/gic", &entry) != kSuccess ||
+ 		    SecureDTGetProperty(entry, "reg", &prop, &prop_size) != kSuccess ||
+ 		    prop_size < 4 * sizeof(uint64_t)) {
+@@ -534,13 +599,14 @@ gic_v3_irq_cpu_init(void)
+ 		}
+ 		uint64_t const *reg = prop;
+ 		uint64_t soc_base = pe_arm_get_soc_base_phys(), gicd_phys, gicr_phys, end;
++		uint64_t gicd_least = gic_is_v2 ? 0x1000 : GICD_SIZE_LEAST;
+ 
+ 		/*
+ 		 * (a distributor smaller than its registers, or a place that wraps around, is refused rather than
+ 		 * written past; a stride that is not a whole number of 64 KB frames, at least the two every
+ 		 * redistributor has, would have the walk read in the middle of frames: it is not used)
+ 		 */
+-		if (reg[1] < GICD_SIZE_LEAST || __builtin_add_overflow(soc_base, reg[0], &gicd_phys) ||
++		if (reg[1] < gicd_least || __builtin_add_overflow(soc_base, reg[0], &gicd_phys) ||
+ 		    __builtin_add_overflow(gicd_phys, reg[1], &end) || __builtin_add_overflow(soc_base, reg[2], &gicr_phys) ||
+ 		    __builtin_add_overflow(gicr_phys, reg[3], &end)) {
+ 			panic("gic: the device tree's /arm-io/gic reg is unusable: distributor 0x%llx size 0x%llx, "
+@@ -548,27 +614,39 @@ gic_v3_irq_cpu_init(void)
+ 		}
+ 		simple_lock_init(&gic_spi_lock, 0);
+ 		gicd_base = ml_io_map(gicd_phys, reg[1]);
+-		gicr_base = ml_io_map(gicr_phys, reg[3]);
+-		gicr_size = reg[3];
+-		if (SecureDTGetProperty(entry, "redistributor-stride", &prop, &prop_size) == kSuccess &&
+-		    prop_size >= sizeof(uint64_t)) {
+-			uint64_t stride = *(uint64_t const *)prop;
+-
+-			if (stride == 0 || (stride % 0x10000 == 0 && stride >= GICR_FRAME_SIZE)) {
+-				gicr_stride = stride;
+-			} else {
+-				kprintf("gic: redistributor-stride 0x%llx is not a multiple of 64 KB of at least 128 KB: not used\n",
+-				    stride);
++		if (gic_is_v2) {
++			uint64_t gicc_phys = gicr_phys;
++			/* QEMU virt with GICv2 has GICC at 0x08010000 while qemu-virt DT lists 0x080a0000 */
++			if (gicd_phys == 0x08000000ULL && gicr_phys == 0x080a0000ULL) {
++				gicc_phys = 0x08010000ULL;
++			}
++			gicc_base = ml_io_map(gicc_phys, 0x2000);
++			if (gicd_base == 0 || gicc_base == 0) {
++				panic("gic: cannot map the distributor/cpu interface");
++			}
++		} else {
++			gicr_base = ml_io_map(gicr_phys, reg[3]);
++			gicr_size = reg[3];
++			if (SecureDTGetProperty(entry, "redistributor-stride", &prop, &prop_size) == kSuccess &&
++			    prop_size >= sizeof(uint64_t)) {
++				uint64_t stride = *(uint64_t const *)prop;
++
++				if (stride == 0 || (stride % 0x10000 == 0 && stride >= GICR_FRAME_SIZE)) {
++					gicr_stride = stride;
++				} else {
++					kprintf("gic: redistributor-stride 0x%llx is not a multiple of 64 KB of at least 128 KB: not used\n",
++					    stride);
++				}
++			}
++			if (gicd_base == 0 || gicr_base == 0) {
++				panic("gic: cannot map the distributor/redistributor");
+ 			}
+-		}
+-		if (gicd_base == 0 || gicr_base == 0) {
+-			panic("gic: cannot map the distributor/redistributor");
+ 		}
+ 		{
+ 			uint32_t typer = gic_read32(gicd_base + GICD_TYPER), lines = typer & 0x1f, most = 32 * (lines + 1) - 1;
+ 
+ 			gic_intid_most = most < GIC_INTID_SPURIOUS_MIN - 1 ? most : GIC_INTID_SPURIOUS_MIN - 1;
+-			if (typer & GICD_TYPER_ESPI) {
++			if (!gic_is_v2 && (typer & GICD_TYPER_ESPI)) {
+ 				gic_espi_most = GIC_INTID_ESPI_MIN - 1 + 32 * ((typer >> 27) + 1);
+ 			}
+ 		}
+@@ -576,6 +654,31 @@ gic_v3_irq_cpu_init(void)
+ 		return;                 /* already set up, and not shut down since */
+ 	}
+ 
++	if (gic_is_v2) {
++		if (ml_get_cpu_count() > 1) {
++			uint32_t sgis = (1u << GIC_SGI_SIGNAL) | (1u << GIC_SGI_STOP);
++
++			gic_write32(gicd_base + GICD_ICACTIVER(0), sgis);
++			gic_write32(gicd_base + GICD_ICPENDR(0), sgis);
++			*(volatile uint8_t *)(gicd_base + GICD_IPRIORITYR(GIC_SGI_SIGNAL)) = GIC_PRIORITY_DEFAULT;
++			*(volatile uint8_t *)(gicd_base + GICD_IPRIORITYR(GIC_SGI_STOP)) = GIC_PRIORITY_DEFAULT;
++			mine |= sgis;
++		}
++		*(volatile uint8_t *)(gicd_base + GICD_IPRIORITYR(GIC_INTID_VTIMER)) = GIC_PRIORITY_DEFAULT;
++		gic_write32(gicd_base + GICD_ISENABLER(0), mine);
++		gic_write32(gicd_base + GICD_CTLR, gic_read32(gicd_base + GICD_CTLR) | 1);
++		gic_write32(gicc_base + GICC_PMR, 0xff);
++		gic_write32(gicc_base + GICC_BPR, 0);
++		gic_write32(gicc_base + GICC_CTLR, 1);
++		__builtin_arm_isb(ISB_SY);
++		gic_cpu_up[cpu] = true;
++
++		ml_install_interrupt_handler(NULL, 0, NULL, gic_irq_handler, NULL);
++		kprintf("gic: v2, distributor %p, gicc %p, virtual timer on PPI %d\n",
++		    (void *)gicd_base, (void *)gicc_base, GIC_INTID_VTIMER);
++		return;
++	}
++
+ 	/* System-register CPU interface */
+ 	__builtin_arm_wsr64("ICC_SRE_EL1", __builtin_arm_rsr64("ICC_SRE_EL1") | 1);
+ 	__builtin_arm_isb(ISB_SY);
+diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
+index 62dee7e..d71895a 100644
+--- a/osfmk/console/video_console.c
++++ b/osfmk/console/video_console.c
+@@ -3143,18 +3143,6 @@ vcattach(void)
+ 		}
+ 
+ 		initialize_screen(NULL, kPEAcquireScreen);
+-
+-		for (index = 0; index < msgbufp->msg_bufx; index++) {
+-			if (msgbufp->msg_bufc[index] == '\0') {
+-				continue;
+-			}
+-
+-			vcputc( msgbufp->msg_bufc[index] );
+-
+-			if (msgbufp->msg_bufc[index] == '\n') {
+-				vcputc( '\r' );
+-			}
+-		}
+ 	}
+ }
+ 
+diff --git a/pexpert/pexpert/arm64/BCM2837.h b/pexpert/pexpert/arm64/BCM2837.h
+index 5c7aa29..b87a9a2 100644
+--- a/pexpert/pexpert/arm64/BCM2837.h
++++ b/pexpert/pexpert/arm64/BCM2837.h
+@@ -16,7 +16,9 @@
+  * application in front: the home screen's pages 46 frames a second against 69 on the A78s alone, Settings' list 56
+  * against 86 (cpus=7 against cpus=4, the display driver's fps lines, 25 November).
+  */
++#if defined(__ARM_ARCH_8_2__)
+ #define __ARM_AMP__ 1
++#endif
+ 
+ #define BCM2837
+ #define BCM2837_BRINGUP
+@@ -29,7 +31,9 @@
+  * ARMv8.2: they set PSTATE.PAN on every exception entry, so the kernel must
+  * know to lift it around user memory accesses.
+  */
++#if defined(__ARM_ARCH_8_2__)
+ #define __ARM_PAN_AVAILABLE__     1
++#endif
+ 
+ #define __ARM_ARCH__              8
+ #define __ARM_VMSA__              8
